@@ -25,7 +25,7 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
     private volatile bool _stopping;
 
     /// <summary>How long a service stop waits for the game servers' own stop and save commands.</summary>
-    private static readonly TimeSpan ServerStopWait = TimeSpan.FromSeconds(75);
+    private static readonly TimeSpan ServerStopWait = TimeSpan.FromSeconds(200);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -89,6 +89,22 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
         // Remember each running server's PID in servers.json (the WPF client does this through its view models), so a
         // restarted service can reattach to servers that kept running — see the TryReattach loop below.
         var pidLock = new object();
+        // An RCON password created at start must be in servers.json: Stop reads the server's settings from there.
+        manager.RconPasswordGenerated += server =>
+        {
+            try
+            {
+                lock (pidLock)
+                {
+                    var all   = config.LoadServers();
+                    var entry = all.FirstOrDefault(x => x.Id == server.Id);
+                    if (entry == null) return;
+                    entry.RconPassword = server.RconPassword;
+                    config.SaveServers(all);
+                }
+            }
+            catch (Exception ex) { logger.LogWarning(ex, "Could not save the RCON password for {Server}", server.DisplayName); }
+        };
         manager.StatusChanged += (id, status) =>
         {
             if (status is not (ServerStatus.Running or ServerStatus.Stopped or ServerStatus.Error)) return;
@@ -115,6 +131,8 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
         var healthCheck  = new ServerHealthService(manager, backend, notify, config);
         var logWatcher   = new LogWatcherService(manager, backend, notify);
         _wake = wake; _health = healthCheck;
+        wake.SavedSettings = FindServer;
+        wake.IdleNotice += (id, text) => logger.LogInformation("{Server}: {Text}", FindServer(id)?.DisplayName ?? id, text);
         healthCheck.StartMonitoring();
 
         // Rules and settings can change in the client while a server runs, so the service reads the server's saved
@@ -421,6 +439,13 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
                     runningIds.Add(cfg.Id);
                     var server = inst.Server;   // the live object — CurrentPlayers/PlayerCountUnknown are set on it, not on a reloaded copy
 
+                    // "Shut down when empty" ticked or cleared in the client while the server runs applies from here on.
+                    if (!_stopping && server.Status == ServerStatus.Running)
+                    {
+                        if (cfg.ShutDownWhenEmpty) _wake?.ArmIdleShutdown(cfg);
+                        else _wake?.DisarmIdleShutdown(cfg.Id);
+                    }
+
                     var players = await backend.GetOnlinePlayersAsync(server);
                     if (server.PlayerCountUnknown) continue;   // failed query ≠ everybody left
 
@@ -491,6 +516,9 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
                     else if (!waiting.ContainsKey(cfg.Id))
                     {
                         waiting[cfg.Id] = DateTime.UtcNow;
+                        logger.LogInformation("{Server}: update waiting — {Reason}", cfg.DisplayName, live.PlayerCountUnknown
+                            ? "WGS cannot read the player count right now, so it can't tell whether the server is empty"
+                            : "players are online");
                         if (cfg.AnnouncePendingUpdate) await manager.WarnPlayersAsync(live, PendingUpdate.PlayerNotice);
                     }
                 }
@@ -499,7 +527,7 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
         }
     }
 
-    /// <returns>True when a newer build is waiting for the server to empty.</returns>
+    /// <returns>True when a newer build or mod version is waiting for the server to empty.</returns>
     private async Task<bool> UpdateIfNewerAsync(GameServer cfg, GameServer live, Games.IGamePlugin plugin, ServerManagerService manager,
         LocalServerBackend backend, SteamCmdService steamCmd, BackupService backup, NotificationService notify,
         ConfigService config, CancellationToken ct)
@@ -507,12 +535,20 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
         var branch = cfg.GameSpecificSettings.TryGetValue("steamBranch", out var b) && !string.IsNullOrWhiteSpace(b) ? b : plugin.SteamBranch;
         var installed = plugin.GetSteamInstalledBuildId(cfg);
         var latest    = await steamCmd.GetLatestBuildIdAsync(plugin.SteamAppId, branch, plugin.RequiresSteamLogin ? config.SteamLogin : null);
-        if (latest == null || (installed != null && installed == latest)) return false;
+        var mods = new List<ModAutoUpdate.Pending>();
+        if (cfg.AutoUpdateMods && ModAutoUpdate.IsSupported(plugin))
+        {
+            try { mods = await ModAutoUpdate.CheckAsync(cfg); }
+            catch (Exception ex) { logger.LogWarning(ex, "Could not check mod updates of {Server}", cfg.DisplayName); }
+        }
+        var gameUpdate = latest != null && !(installed != null && installed == latest);
+        if (!gameUpdate && mods.Count == 0) return false;
 
         bool Empty() => !live.PlayerCountUnknown && live.CurrentPlayers == 0;
         if (cfg.UpdateOnlyWhenEmpty && !Empty()) return true;
 
-        logger.LogInformation("Updating {Server}: build {Old} -> {New}", cfg.DisplayName, installed ?? "unknown", latest);
+        if (gameUpdate) logger.LogInformation("Updating {Server}: build {Old} -> {New}", cfg.DisplayName, installed ?? "unknown", latest);
+        if (mods.Count > 0) logger.LogInformation("Updating mods of {Server}: {Mods}", cfg.DisplayName, ModAutoUpdate.Describe(mods));
         if (!cfg.UpdateOnlyWhenEmpty)
         {
             await manager.WarnPlayersAsync(live, "Server restarting for an update in 1 minute");
@@ -524,16 +560,28 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
         try
         {
             live.AutoRestart = false;   // no crash-restart in the middle of stop -> update -> start
+            ModAutoUpdate.MarkTried(cfg, mods);
             await manager.StopAsync(live);
             if (cfg.BackupOnShutdown)
             {
                 try { await backup.CreateBackupAsync(cfg); }
                 catch (Exception ex) { logger.LogWarning(ex, "Backup after shutdown failed for {Server}", cfg.DisplayName); }
             }
-            await backend.InstallAsync(FindFresh(config, cfg.Id) ?? cfg);
+            if (gameUpdate)
+                await backend.InstallAsync(FindFresh(config, cfg.Id) ?? cfg);
+            else if (cfg.BackupEnabled && !cfg.BackupOnShutdown && !cfg.BackupOnStart)
+            {
+                try { await backup.CreateBackupAsync(cfg); }
+                catch (Exception ex) { logger.LogWarning(ex, "Backup before the mod update failed for {Server}", cfg.DisplayName); }
+            }
             live.AutoRestart = wasAutoRestart;
 
             var fresh = FindFresh(config, cfg.Id) ?? cfg;
+            if (fresh.AutoUpdateMods)
+            {
+                try { await ModAutoUpdate.ApplyAsync(fresh, line => logger.LogInformation("{Server}: {Line}", fresh.DisplayName, line)); }
+                catch (Exception ex) { logger.LogWarning(ex, "Mod update of {Server} failed", fresh.DisplayName); }
+            }
             if (fresh.BackupOnStart)
             {
                 try { await backup.CreateBackupAsync(fresh); }

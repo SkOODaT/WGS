@@ -24,6 +24,7 @@ public class GameServer
     public int  AutoUpdateIntervalMin  { get; set; } = 30;   // minutes between update checks
     public bool UpdateOnlyWhenEmpty    { get; set; } = false; // periodic auto-update waits until no players are online
     public bool AnnouncePendingUpdate  { get; set; } = false; // tell players in game while an update waits for them to leave
+    public bool AutoUpdateMods         { get; set; } = false; // with AutoUpdate: also install newer mod versions
     public bool AutoStart              { get; set; } = false;
     public bool WakeOnDemand           { get; set; } = false;
     public bool WakeOnDemandPortTrigger { get; set; } = true;
@@ -90,10 +91,11 @@ public class GameServer
     [JsonIgnore]
     public int CurrentPlayers { get; set; }
 
-    /// <summary>True while the last player query failed (A2S/REST/SLP unreachable), i.e. CurrentPlayers is
-    /// NOT a real count. Idle shutdown must treat this as "unknown", never as "nobody online".</summary>
+    /// <summary>True until a player query has answered, and again while it fails (A2S/REST/SLP/RCON unreachable, or
+    /// WGS has no way to ask this game at all), i.e. CurrentPlayers is NOT a real count. Idle shutdown and "update
+    /// only when empty" must treat this as "unknown", never as "nobody online".</summary>
     [JsonIgnore]
-    public bool PlayerCountUnknown { get; set; }
+    public bool PlayerCountUnknown { get; set; } = true;
 
     [JsonIgnore]
     public TimeSpan Uptime { get; set; }
